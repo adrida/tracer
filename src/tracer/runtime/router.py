@@ -176,13 +176,18 @@ class Router:
                 "accept_score": 0.0, "stage": -1}
 
     def predict_batch(
-        self, inputs: Union[List[str], np.ndarray],
+        self,
+        inputs: Union[List[str], np.ndarray],
+        fallback: Optional[Callable] = None,
     ) -> dict:
         """Route a batch.
 
         Parameters
         ----------
         inputs : list of text strings (requires embedder) or (n, dim) embedding array
+        fallback : called once per deferred row with that row's input (the text, or the
+            embedding row); its return value is that row's label. Unlike `predict`, which
+            calls it with no arguments, a batch needs the input to know which row to label.
 
         Returns
         -------
@@ -210,6 +215,10 @@ class Router:
             if handled[i]:
                 labels.append(self._idx_to_label.get(int(preds[i]), str(preds[i])))
                 decisions.append("handled")
+            elif fallback is not None:
+                original = inputs[i] if isinstance(inputs, list) else X[i]
+                labels.append(fallback(original))
+                decisions.append("deferred")
             else:
                 labels.append(None)
                 decisions.append("deferred")

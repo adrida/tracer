@@ -183,3 +183,33 @@ def test_fallback_called_on_deferred(fitted):
             break
     if not deferred_found:
         pytest.skip("no deferred prediction found, policy handled everything")
+
+
+def test_predict_batch_fallback_labels_only_deferred_rows(router, fitted):
+    """predict_batch(fallback=...) gives each deferred row the fallback's label, called once per
+    deferred row with that row's input; handled rows keep their labels."""
+    _, X = fitted
+    rng = np.random.RandomState(7)
+    batch = rng.randn(200, X.shape[1]).astype(np.float32) * 100
+    plain = router.predict_batch(batch)
+    deferred = [i for i, d in enumerate(plain["decisions"]) if d == "deferred"]
+    if not deferred:
+        pytest.skip("no deferred rows, policy handled everything")
+
+    seen = []
+
+    def teacher(item):
+        seen.append(np.asarray(item))
+        return "teacher_label"
+
+    out = router.predict_batch(batch, fallback=teacher)
+    assert len(seen) == len(deferred)
+    for i, item in zip(deferred, seen, strict=True):
+        assert np.allclose(item, batch[i])
+        assert out["labels"][i] == "teacher_label"
+        assert out["decisions"][i] == "deferred"
+    handled = [i for i, d in enumerate(plain["decisions"]) if d == "handled"]
+    for i in handled:
+        assert out["labels"][i] == plain["labels"][i]
+        assert out["decisions"][i] == "handled"
+    assert np.array_equal(out["handled"], plain["handled"])
