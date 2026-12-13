@@ -8,6 +8,10 @@ versioning.
 These entries describe repository source. They do not announce a new PyPI or
 npm release; check the installed package version before relying on them.
 
+### Added
+- `Router.predict_batch()` accepts `fallback`, called once per deferred row with
+  that row's input; its return value becomes the row's label (#28).
+
 ### Documentation
 - Document direct student predictions, teacher deferral and the OOD guard.
 - Add an [overview](docs/system1.md) covering the teacher/student contract,

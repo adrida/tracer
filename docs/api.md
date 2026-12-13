@@ -336,7 +336,7 @@ else:
 Route a batch of inputs. Accepts list of texts or embedding matrix.
 
 ```python
-router.predict_batch(inputs) -> dict
+router.predict_batch(inputs, fallback=None) -> dict
 ```
 
 **Parameters:**
@@ -344,12 +344,13 @@ router.predict_batch(inputs) -> dict
 | Name | Type | Description |
 |------|------|-------------|
 | `inputs` | `list[str] \| np.ndarray` | Texts (requires embedder) or embeddings `(n, dim)` |
+| `fallback` | `Callable \| None` | Called once per deferred row with that row's input; the return value becomes its label. Unlike `predict()`, it receives an argument. |
 
 **Returns:**
 
 ```python
 {
-    "labels":    list[str | None],  # None for deferred inputs
+    "labels":    list[str | None],  # deferred: fallback value, else None
     "decisions": list[str],     # "handled" or "deferred" for each
     "handled":   np.ndarray,    # bool array, shape (n,)
     "preds":     np.ndarray,    # internal predictions; use only where handled
@@ -371,6 +372,9 @@ print(batch["decisions"])  # ["handled", "handled", "deferred"]
 batch = router.predict_batch(X_test)
 n_handled = batch["handled"].sum()
 print(f"Handled: {n_handled}/{len(X_test)}")
+
+# Send deferred rows to the teacher
+batch = router.predict_batch(["query 1", "query 2"], fallback=lambda text: call_my_teacher(text))
 ```
 
 ---
