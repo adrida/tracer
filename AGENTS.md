@@ -113,8 +113,10 @@ third decision state or reason field. `accept_score` is not a calibrated
 correctness probability. A fallback response still has `decision="deferred"`.
 
 `predict_batch()` returns labels, decisions, the handled mask, internal prediction
-indices and stage IDs. It does not call a teacher for deferred rows. The caller
-must process those rows explicitly.
+indices and stage IDs. With `fallback=fn`, `fn(row_input)` is called once per
+deferred row (the text, or the embedding row) and its return value becomes that
+row's label. Without it, deferred labels are `None` and the caller must process
+those rows explicitly.
 
 ## Certification and failure handling
 
