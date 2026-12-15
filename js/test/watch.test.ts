@@ -124,6 +124,63 @@ describe("Watcher wrapper", () => {
     expect(cap.out[0].error).toContain("sync-boom");
   });
 
+  describe("throwing extractors never break the host call", () => {
+    const bad = (): never => {
+      throw new TypeError("bad extractor");
+    };
+    const variants: Array<[string, { extractInput?: typeof bad; extractOutput?: typeof bad }]> = [
+      ["extractInput", { extractInput: bad }],
+      ["extractOutput", { extractOutput: bad }],
+      ["extractInput and extractOutput", { extractInput: bad, extractOutput: bad }],
+    ];
+
+    for (const [label, opts] of variants) {
+      it(`${label} throwing: sync host result is returned and span is ok`, () => {
+        const cap = new ListSink();
+        const w = new Watcher("xs", { sink: cap, ...opts });
+        const f = w.wrap((t: string) => "r:" + t);
+        expect(f("a")).toBe("r:a");
+        expect(cap.out).toHaveLength(1);
+        expect(cap.out[0].status).toBe("ok");
+      });
+
+      it(`${label} throwing: async host result is returned and span is ok`, async () => {
+        const cap = new ListSink();
+        const w = new Watcher("xa", { sink: cap, ...opts });
+        const f = w.wrap(async (t: string) => "r:" + t);
+        await expect(f("a")).resolves.toBe("r:a");
+        expect(cap.out).toHaveLength(1);
+        expect(cap.out[0].status).toBe("ok");
+      });
+    }
+
+    it("extractInput throwing still runs the host and keeps the host error (sync)", () => {
+      const cap = new ListSink();
+      const w = new Watcher("xe", { sink: cap, extractInput: bad });
+      const host = vi.fn(() => {
+        throw new Error("host-boom");
+      });
+      expect(() => w.wrap(host)("a")).toThrow("host-boom");
+      expect(host).toHaveBeenCalledTimes(1);
+      expect(cap.out).toHaveLength(1);
+      expect(cap.out[0].status).toBe("error");
+      expect(cap.out[0].error).toContain("host-boom");
+    });
+
+    it("extractInput throwing still runs the host and keeps the host error (async)", async () => {
+      const cap = new ListSink();
+      const w = new Watcher("xea", { sink: cap, extractInput: bad });
+      const host = vi.fn(async () => {
+        throw new Error("host-boom");
+      });
+      await expect(w.wrap(host)("a")).rejects.toThrow("host-boom");
+      expect(host).toHaveBeenCalledTimes(1);
+      expect(cap.out).toHaveLength(1);
+      expect(cap.out[0].status).toBe("error");
+      expect(cap.out[0].error).toContain("host-boom");
+    });
+  });
+
   it("auto-extracts a provider response (shape 1) when wrapped fn returns it", async () => {
     const cap = new ListSink();
     const w = new Watcher("p1", { sink: cap });
