@@ -703,7 +703,7 @@ class WatcherClass {
   wrap<F extends AnyFn>(fn: F): F {
     const self = this;
     const wrapped = function (this: unknown, ...args: unknown[]): unknown {
-      const span = self.begin(self.extractInput(args));
+      const span = self.begin(self.safeInput(args));
       return ACTIVE.run(span, () => {
         let result: unknown;
         try {
@@ -798,8 +798,21 @@ class WatcherClass {
 
   /** Auto-capture from a returned provider response, else plain output text. */
   private capture(span: GenAISpan, result: unknown): void {
-    extractResponse(span, result);
-    if (!span.outputText) span.outputText = this.extractOutput(result);
+    try {
+      extractResponse(span, result);
+      if (!span.outputText) span.outputText = this.extractOutput(result);
+    } catch (e) {
+      debugLog(`capture failed: ${String(e)}`);
+    }
+  }
+
+  private safeInput(args: unknown[]): string {
+    try {
+      return this.extractInput(args);
+    } catch (e) {
+      debugLog(`extractInput failed: ${String(e)}`);
+      return "";
+    }
   }
 
   private failAndFinish(span: GenAISpan, e: unknown): void {
