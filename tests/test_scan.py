@@ -57,6 +57,35 @@ def test_thin_data_gate_message_points_at_force_and_suggestion(tmp_path):
     assert "force=True" in msg
 
 
+@pytest.mark.parametrize("bad_shape", [(), (5,), (5, 0), (5, 1, 1)])
+def test_scan_rejects_invalid_embedding_shapes(tmp_path, bad_shape):
+    p, _ = _write_traces(tmp_path, 5)
+    with pytest.raises(ValueError, match="nonempty 2-D"):
+        scan(p, embeddings=np.zeros(bad_shape), force=True)
+
+
+def test_scan_rejects_nonfinite_embeddings_even_on_held_out_rows(tmp_path):
+    p, X = _write_traces(tmp_path, 5)
+    held_out_index = np.random.default_rng(7).permutation(len(X))[-1]
+    X[held_out_index, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        scan(p, embeddings=X, force=True)
+
+
+def test_scan_requires_two_traces_even_when_forced(tmp_path):
+    p, X = _write_traces(tmp_path, 1)
+    with pytest.raises(ThinDataError, match="at least two"):
+        scan(p, embeddings=X, force=True)
+
+
+def test_forced_scan_with_two_traces_still_runs(tmp_path):
+    p, X = _write_traces(tmp_path, 2)
+    result = scan(p, embeddings=X, force=True)
+    assert result.n_traces == 2
+    assert result.clusters[0].n_fit == 1
+    assert result.clusters[0].n_held == 1
+
+
 def test_scan_runs_above_minimum_without_force(tmp_path):
     p, X = _write_traces(tmp_path, 1200)
     r = scan(p, embeddings=X, force=False)
