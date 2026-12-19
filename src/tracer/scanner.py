@@ -46,7 +46,7 @@ SUGGESTED_SCAN_TRACES = 5_000
 
 
 class ThinDataError(ValueError):
-    """Raised when a non-forced scan is run on fewer than MIN_SCAN_TRACES."""
+    """Raised when a scan has too few usable traces."""
 
 
 def _cp_lower(k: int, n: int, alpha: float) -> float:
@@ -173,6 +173,10 @@ def scan(
     sampling assumptions, not a simultaneous guarantee for selected clusters
     or a certificate for a serving policy.
 
+    The scan needs at least two usable traces, even with force=True, to have
+    both a fitting and a held-out example. Supply precomputed embeddings as a
+    finite 2-D matrix with one row per usable trace and at least one column.
+
     force: on thin data a cluster may not have enough held-out members for any
     bound to clear the target, however clean the traffic actually is. With
     force=True the scan does not change the binomial maths (the bound stays the
@@ -184,6 +188,11 @@ def scan(
     n = len(inputs)
     alpha = max(0.01, 1.0 - target)
 
+    if force and n < 2:
+        raise ThinDataError(
+            "scan needs at least two usable traces even with force=True, "
+            "so the fitting and held-out splits each contain a trace."
+        )
     if n < MIN_SCAN_TRACES and not force:
         raise ThinDataError(
             f"scan needs at least {MIN_SCAN_TRACES:,} traces for a stable read "
@@ -197,8 +206,12 @@ def scan(
         X = embed_texts(inputs, model=model)
     else:
         X = np.asarray(embeddings, dtype=np.float32)
-        if X.shape[0] != n:
-            raise ValueError(f"embeddings rows {X.shape[0]} != usable traces {n}")
+    if X.ndim != 2 or X.shape[1] == 0:
+        raise ValueError("embeddings must be a nonempty 2-D matrix with at least one column")
+    if X.shape[0] != n:
+        raise ValueError(f"embeddings rows {X.shape[0]} != usable traces {n}")
+    if not np.isfinite(X).all():
+        raise ValueError("embeddings must contain only finite values")
 
     rng = np.random.default_rng(seed)
     order = rng.permutation(n)
