@@ -5,12 +5,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from sklearn.linear_model import LogisticRegression
-from sklearn.neighbors import NearestNeighbors
 
 from tracer.api import fit, load_router
 from tracer.config import FitConfig
 from tracer.embeddings.index import EmbeddingIndex
-from tracer.fit.ood import fit_ood_gate, ood_mask
+from tracer.fit.ood import NeighbourIndex, fit_ood_gate, ood_mask
 from tracer.fit.pipeline import _predict, apply_stage, _calibrate_threshold, _cp_lower, fit_frontier
 from tracer.runtime.router import Router
 
@@ -77,7 +76,7 @@ def test_router_reuses_ood_index(monkeypatch):
     router = Router([], ['a'], SimpleNamespace(embedding_dim=3), ood_gate=gate, train_embeddings=X)
     def unexpected_fit(*args, **kwargs):
         raise AssertionError('OOD index was rebuilt during prediction')
-    monkeypatch.setattr(NearestNeighbors, 'fit', unexpected_fit)
+    monkeypatch.setattr(NeighbourIndex, '__init__', unexpected_fit)
     for _ in range(2):
         np.testing.assert_array_equal(router._ood_flags(queries, np.zeros(3)), expected)
 

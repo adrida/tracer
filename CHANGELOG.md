@@ -19,6 +19,11 @@ npm release; check the installed package version before relying on them.
 - Correct stale integration examples and unsupported latency, savings and
   monotonic-coverage claims. Keep historical paper results identified as such.
 
+### Performance
+- The OOD guard keeps its reference embeddings in float32 and finds neighbours
+  with one matrix product, where scikit-learn converted the whole reference to
+  float64 on every call. Rows the policy already deferred are no longer checked.
+
 ### Fixed
 - Make direct `fit()` transactional as well as `update()`: partial reports,
   indexes, or manifests cannot replace a previously working generation.

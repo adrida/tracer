@@ -12,7 +12,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from tracer.fit.ood import fit_ood_gate, ood_mask
+from tracer.fit.ood import NeighbourIndex, fit_ood_gate, ood_mask
 
 
 def _train(n=500, dim=16, seed=0):
@@ -41,6 +41,18 @@ def test_far_points_are_flagged_in_distribution_passes():
     assert ood_mask(X_in, X, q, gate).mean() < 0.2
     # every far query is flagged OOD
     assert ood_mask(X_far, X, q, gate).all()
+
+
+@pytest.mark.parametrize("offset, scale", [(0, 1), (0, 1e-3), (500, 1), (0, 1e4)])
+def test_distances_match_an_exact_search(offset, scale):
+    # An offset far larger than the spread is where a float32 matrix product alone loses the distances.
+    from sklearn.neighbors import NearestNeighbors
+    rng = np.random.RandomState(5)
+    X = (rng.normal(size=(700, 24)) * scale + offset).astype(np.float32)
+    queries = np.vstack([X[:5], X[5:300] + rng.normal(size=(295, 24)).astype(np.float32) * scale * .3])
+    exact, _ = NearestNeighbors(algorithm="brute").fit(X.astype(np.float64)).kneighbors(
+        queries.astype(np.float64), n_neighbors=10)
+    np.testing.assert_allclose(NeighbourIndex(X).distances(queries, 10), exact, rtol=1e-4, atol=1e-4 * scale)
 
 
 def test_gate_none_on_tiny_data():
