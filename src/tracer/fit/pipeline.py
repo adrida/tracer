@@ -8,7 +8,8 @@ Threshold calibration: sweep all unique scores, pick max coverage >= target TA.
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from functools import partial
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
@@ -16,7 +17,8 @@ from sklearn.metrics import accuracy_score, f1_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-from tracer.fit.surrogate import search_best_surrogate
+from tracer.fit.checkpoint import CALIBRATION, DEVELOPMENT_SHARES, TRAIN, VALIDATION, role_rows
+from tracer.fit.surrogate import TrainedSurrogate, best_surrogate, train_candidates
 
 
 LogFn = Callable[[str], None]
@@ -100,6 +102,67 @@ def _subsample(X, y, max_n, seed=42):
         keep.extend(rng.choice(ci, size=min(len(ci), per_cls), replace=False).tolist())
     keep = np.array(sorted(keep), dtype=int)
     return X[keep], y[keep]
+
+
+def _split_by_role(X, y, roles, max_n, seed=42):
+    """Split rows whose role is already set, drawing at most `max_n` of them."""
+    split, n_fit = {}, 0
+    for role in (TRAIN, VALIDATION, CALIBRATION):
+        rows = role_rows(roles, role)
+        limit = max(1, int(round(DEVELOPMENT_SHARES[role] * max_n)))
+        split[f"X_{role}"], split[f"y_{role}"] = _subsample(X[rows], y[rows], limit, seed=seed)
+        n_fit += len(split[f"y_{role}"])
+    return {**split, "n_fit": n_fit}
+
+
+class SurrogateSweeps:
+    """Runs the surrogate sweeps of one fit and keeps what they learned.
+
+    The first stage of every pipeline family trains on the same split, so its
+    sweep runs once and is shared by the families and by the targets.
+    """
+
+    def __init__(self, skip: Iterable[str] = (), seed: int = 42, only: Iterable[str] = (),
+                 resume: Optional[Mapping[str, Any]] = None):
+        self.skip, self.only, self._seed = tuple(skip), tuple(only), seed
+        self._resume = resume or {}
+        self._first: Optional[tuple] = None
+        self.first_stage: List[TrainedSurrogate] = []
+        self._winners: List[str] = []
+
+    @property
+    def resumes(self) -> bool:
+        return bool(self._resume)
+
+    def search_first(self, split: dict, on_candidate=None):
+        """Best surrogate on the shared split. Trains only on the first call."""
+        if self._first is None:
+            self.first_stage = train_candidates(
+                split["X_train"], split["y_train"], split["X_val"], split["y_val"],
+                on_candidate=on_candidate, skip=self.skip, seed=self._seed,
+                only=self.only, resume=self._resume)
+            self._first = self._best(self.first_stage)
+        return self._first
+
+    def search_residual(self, X_train, y_train, X_val, y_val, on_candidate=None):
+        """Best surrogate on the rows an earlier stage deferred.
+
+        Those rows change with the earlier stage, so this sweep starts from scratch.
+        """
+        return self._best(train_candidates(
+            X_train, y_train, X_val, y_val, on_candidate=on_candidate,
+            skip=self.skip, seed=self._seed, only=self.only))
+
+    def _best(self, trained: List[TrainedSurrogate]):
+        clf, name, metrics = best_surrogate(trained)
+        if name is not None:
+            self._winners.append(name)
+        return clf, name, metrics
+
+    def ranking(self) -> List[str]:
+        """Candidate names: the winner of each sweep, then the first stage by validation F1."""
+        by_f1 = sorted(self.first_stage, key=lambda t: -t.metrics["teacher_f1"])
+        return list(dict.fromkeys([*self._winners, *(t.name for t in by_f1)]))
 
 
 def _accept_features(probs: np.ndarray) -> np.ndarray:
@@ -219,7 +282,7 @@ def _predict(clf, X):
 
 
 def build_global(split, target_ta, alpha: float = 0.1, log: Optional[LogFn] = None,
-                 skip: Iterable[str] = (), seed=42):
+                 skip: Iterable[str] = (), seed=42, sweeps: Optional[SurrogateSweeps] = None):
     """Select an accept-all candidate using a development bound diagnostic.
 
     Final deployment certification is separate from this candidate sweep.
@@ -230,9 +293,8 @@ def build_global(split, target_ta, alpha: float = 0.1, log: Optional[LogFn] = No
 
     t0 = time.perf_counter()
     log(f"  build_global: surrogate sweep on {len(split['X_train'])} train / {len(split['X_val'])} val")
-    clf, name, val_m = search_best_surrogate(
-        split["X_train"], split["y_train"], split["X_val"], split["y_val"],
-        on_candidate=_candidate_log(log), skip=skip, seed=seed)
+    sweeps = sweeps or SurrogateSweeps(skip=skip, seed=seed)
+    clf, name, val_m = sweeps.search_first(split, on_candidate=_candidate_log(log))
     if clf is None:
         log("  build_global: all surrogate candidates failed (no model trained)")
         return {"method": "global", "stages": [], "summary": {
@@ -273,15 +335,14 @@ def _candidate_log(log: LogFn) -> Callable[..., None]:
 
 
 def _build_accepting_stage(X_tr, y_tr, X_val, y_val, X_cal, y_cal, target_ta, stage_name,
-                           alpha: float = 0.1,
-                           log: Optional[LogFn] = None, skip: Iterable[str] = (), seed=42):
+                           search, alpha: float = 0.1, log: Optional[LogFn] = None, seed=42):
+    """One surrogate with its acceptor. `search(on_candidate=...)` returns the surrogate to use."""
     log = log or _noop_log
     if len(np.unique(y_tr)) < 2 or len(X_val) == 0 or len(X_cal) == 0:
         return None
     t0 = time.perf_counter()
     log(f"  {stage_name}: surrogate sweep on {len(X_tr)} train / {len(X_val)} val")
-    clf, name, val_m = search_best_surrogate(
-        X_tr, y_tr, X_val, y_val, on_candidate=_candidate_log(log), skip=skip, seed=seed)
+    clf, name, val_m = search(on_candidate=_candidate_log(log))
     if clf is None:
         log(f"  {stage_name}: all surrogate candidates failed (no model trained)")
         return None
@@ -305,14 +366,15 @@ def _build_accepting_stage(X_tr, y_tr, X_val, y_val, X_cal, y_cal, target_ta, st
 
 
 def build_l2d(split, target_ta, alpha: float = 0.1, log: Optional[LogFn] = None,
-              skip: Iterable[str] = (), seed=42):
+              skip: Iterable[str] = (), seed=42, sweeps: Optional[SurrogateSweeps] = None):
     """L2D: surrogate + acceptor-gated deferral."""
     log = log or _noop_log
+    sweeps = sweeps or SurrogateSweeps(skip=skip, seed=seed)
     log(f"build_l2d: target_TA={target_ta:.2f}")
     s1 = _build_accepting_stage(
         split["X_train"], split["y_train"], split["X_val"], split["y_val"],
         split["X_cal"], split["y_cal"], target_ta, "stage_1",
-        alpha=alpha, log=log, skip=skip, seed=seed)
+        search=partial(sweeps.search_first, split), alpha=alpha, log=log, seed=seed)
     if s1 is None:
         return {"method": "l2d", "stages": [], "summary": {"status": "no_stage", "coverage_cal_total": 0.0}}
     stages = [s1]
@@ -326,14 +388,15 @@ def build_l2d(split, target_ta, alpha: float = 0.1, log: Optional[LogFn] = None,
 
 
 def build_rsb(split, target_ta, alpha: float = 0.1, log: Optional[LogFn] = None,
-              skip: Iterable[str] = (), seed=42):
+              skip: Iterable[str] = (), seed=42, sweeps: Optional[SurrogateSweeps] = None):
     """RSB: residual two-stage cascade."""
     log = log or _noop_log
+    sweeps = sweeps or SurrogateSweeps(skip=skip, seed=seed)
     log(f"build_rsb: target_TA={target_ta:.2f}")
     s1 = _build_accepting_stage(
         split["X_train"], split["y_train"], split["X_val"], split["y_val"],
         split["X_cal"], split["y_cal"], target_ta, "stage_1",
-        alpha=alpha, log=log, skip=skip, seed=seed)
+        search=partial(sweeps.search_first, split), alpha=alpha, log=log, seed=seed)
     if s1 is None:
         return {"method": "rsb", "stages": [], "summary": {"status": "no_stage", "coverage_cal_total": 0.0}}
     stages = [s1]
@@ -345,12 +408,12 @@ def build_rsb(split, target_ta, alpha: float = 0.1, log: Optional[LogFn] = None,
 
     if (rej_tr.sum() >= 50 and rej_val.sum() >= 20 and rej_cal.sum() >= 20
             and len(np.unique(split["y_train"][rej_tr])) >= 2):
+        residual = (split["X_train"][rej_tr], split["y_train"][rej_tr],
+                    split["X_val"][rej_val], split["y_val"][rej_val])
         s2 = _build_accepting_stage(
-            split["X_train"][rej_tr], split["y_train"][rej_tr],
-            split["X_val"][rej_val], split["y_val"][rej_val],
-            split["X_cal"][rej_cal], split["y_cal"][rej_cal],
+            *residual, split["X_cal"][rej_cal], split["y_cal"][rej_cal],
             target_ta, "stage_2",
-            alpha=alpha, log=log, skip=skip, seed=seed)
+            search=partial(sweeps.search_residual, *residual), alpha=alpha, log=log, seed=seed)
         if s2 is not None:
             stages.append(s2)
 
@@ -430,18 +493,30 @@ def _pipeline_cal_summary(method, stages, X_cal, y_cal):
 
 def fit_frontier(X, y_teacher, targets, max_fit_labels=8000, min_coverage=0.05,
                  alpha: float = 0.1,
-                 log: Optional[LogFn] = None, skip: Iterable[str] = (), seed=42):
+                 log: Optional[LogFn] = None, skip: Iterable[str] = (), seed=42,
+                 roles=None, sweeps: Optional[SurrogateSweeps] = None):
     """Build and select global/l2d/rsb candidates on development data.
 
     All returned coverage and agreement values are selection diagnostics.
     They are not certification of the adaptively chosen final serving policy.
+
+    `sweeps` sets which surrogates are trained, and replaces `skip`. `roles`
+    holds the permanent role of each row and replaces the random split. It is
+    required when the sweeps continue surrogates of an earlier fit.
     """
+    sweeps = sweeps or SurrogateSweeps(skip=skip, seed=seed)
+    if sweeps.resumes and roles is None:
+        raise ValueError("Continuing surrogates needs roles: a random split could validate on rows they learned")
     log = log or _noop_log
     log(f"fit_frontier: X={X.shape} targets={sorted(set(float(t) for t in targets))} "
         f"max_fit_labels={max_fit_labels} alpha={alpha}"
-        + (f" skip={tuple(skip)}" if tuple(skip) else ""))
-    X_fit, y_fit = _subsample(X, y_teacher, max_fit_labels, seed=seed)
-    split = _split_buffer(X_fit, y_fit, seed=seed)
+        + (f" skip={sweeps.skip}" if sweeps.skip else "")
+        + (f" only={sweeps.only}" if sweeps.only else ""))
+    if roles is None:
+        X_fit, y_fit = _subsample(X, y_teacher, max_fit_labels, seed=seed)
+        split = _split_buffer(X_fit, y_fit, seed=seed)
+    else:
+        split = _split_by_role(X, y_teacher, roles, max_fit_labels, seed=seed)
     log(f"fit_frontier: split -> {len(split['X_train'])} train / "
         f"{len(split['X_val'])} val / {len(split['X_cal'])} cal")
     builders = {"global": build_global, "l2d": build_l2d, "rsb": build_rsb}
@@ -450,7 +525,7 @@ def fit_frontier(X, y_teacher, targets, max_fit_labels=8000, min_coverage=0.05,
     for target in sorted(set(float(t) for t in targets)):
         candidates = []
         for method_name, builder in builders.items():
-            pipeline = builder(split, target, alpha=alpha, log=log, skip=skip, seed=seed)
+            pipeline = builder(split, target, alpha=alpha, log=log, skip=skip, seed=seed, sweeps=sweeps)
             pipeline["summary"]["method"] = method_name
             if pipeline["summary"].get("coverage_cal_total", 0.0) < min_coverage:
                 if pipeline["summary"].get("status") == "ok":

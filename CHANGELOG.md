@@ -8,6 +8,23 @@ versioning.
 These entries describe repository source. They do not announce a new PyPI or
 npm release; check the installed package version before relying on them.
 
+### Added
+- `plan_refit()` with `RefitPolicy`: skip a refit while the trace set has hardly
+  grown, refit the surrogates that led the last sweep once it has, and sweep the
+  whole zoo again after larger growth. `fit()` and `update()` take the resulting
+  `plan`. Without one they sweep the whole zoo as before.
+- `FitConfig.warm_start`: `sgd_log`, `mlp_1h` and `mlp_2h` continue from the
+  weights of the previous fit (`checkpoint.joblib`). Every trace then keeps one
+  role derived from its id, so a surrogate is not validated, calibrated or
+  certified on a row it has learned. Off by default.
+- `refit_state.json` in the artifact directory records the trace counts, dates
+  and candidate ranking that `plan_refit()` reads.
+
+### Performance
+- The first stage sweep runs once per fit. It was repeated by the global, L2D
+  and RSB families and for every frontier target, on the same split and seed, so
+  the selected pipelines are unchanged.
+
 ### Documentation
 - Document direct student predictions, teacher deferral and the OOD guard.
 - Add an [overview](docs/system1.md) covering the teacher/student contract,

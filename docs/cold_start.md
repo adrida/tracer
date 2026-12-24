@@ -75,6 +75,10 @@ choose thresholds or random seeds by looking at final certification outcomes.
 result = tracer.update("new_traces.jsonl", new_embeddings=X_new)
 ```
 
+Each update sweeps the whole zoo by default. `tracer.plan_refit()` skips it while
+the trace set has hardly grown and otherwise limits it to the surrogates that led
+the last sweep; see the [API reference](api.md#tracerplan_refit).
+
 An update refits and rechecks a policy; coverage can rise or fall. Include a
 representative sample of all traffic, not only old-policy deferrals, if the
 measured coverage is intended to describe overall traffic. The same concerns

@@ -42,3 +42,33 @@ existing threshold rule.
 The regression suite also covers staged-update rollback, retained recovery
 backups, explicit configuration, reproducible seeds, async tracing and
 cancellation, report escaping, path validation, and HTTP error/concurrency paths.
+
+# Refits of a growing trace set
+
+`growing_traces.py` compares three ways to refit while traces accumulate, on
+[Banking77](https://github.com/PolyAI-LDN/task-specific-datasets) (77 intents,
+10,003 training rows) encoded with `all-MiniLM-L6-v2`. The first fit takes 60%
+of the rows, then 16 steps add 4% of that first set each. Every step measures
+the policy in place on the 3,080 rows of the official test split, which no fit
+receives. Target agreement 90%, seed 42, `gbt` and `xgb` left out of all three.
+
+```bash
+pip install -e '.[embeddings]'
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 LOKY_MAX_CPU_COUNT=1 \
+  python benchmarks/growing_traces.py --cache .banking77
+```
+
+Measured on Apple silicon with Python 3.12.13, NumPy 2.0.2 and scikit-learn 1.8.0.
+
+| After the first fit | Refits | CPU seconds | Mean coverage | Mean agreement | Last coverage | Last agreement |
+|---|---:|---:|---:|---:|---:|---:|
+| Sweep at every step | 16 | 883.2 | 79.6% | 92.2% | 97.4% | 92.1% |
+| `plan_refit()` | 8 | 93.7 | 85.7% | 92.3% | 98.6% | 92.0% |
+| `plan_refit()` with `warm_start` | 8 | 97.0 | 79.3% | 91.9% | 97.6% | 92.0% |
+
+Means cover all 17 steps, those where no policy was deployed included. This is
+one dataset, one seed and one order of arrival. The difference in mean coverage
+comes from the steps where no policy passed the final check (3, 2 and 3 of 17).
+Coverage of the deployed policies averages 96.7%, 97.2% and 96.3%. The table
+therefore shows what `plan_refit()` saves and gives no evidence of a coverage
+gain. Continuing from the previous weights saved no CPU time here.

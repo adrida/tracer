@@ -15,11 +15,12 @@ Published package: pip install tracer-llm
 Current checkout with the unreleased corrections: python -m pip install -e .
 The published package may not contain the source changes documented here.
 
-## Core API (4 functions)
+## Core API (5 functions)
 tracer.fit("traces.jsonl", embeddings=X) → FitResult
 tracer.load_router(".tracer", embedder=e) → Router
 router.predict("text" or embedding) → {label, decision, accept_score}
 tracer.update("new.jsonl", new_embeddings=X_new) → FitResult
+tracer.plan_refit(".tracer", n_traces=len(X)) → RefitPlan (mode "skip", "finalists" or "sweep"; pass as plan= to fit/update)
 
 decision is "handled" or "deferred"; OOD is included in "deferred", not a third
 public value. accept_score is a ranking signal, not a correctness probability.

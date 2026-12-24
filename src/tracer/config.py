@@ -40,6 +40,11 @@ class FitConfig:
     # on ~3k × 22-class embedding inputs). See `tracer.fit.surrogate._candidates`
     # for the full set of names.
     skip_candidates: Tuple[str, ...] = ()
+    # Continue the incremental surrogates (sgd_log, mlp_1h, mlp_2h) from the
+    # weights saved by the previous fit in the artifact directory. Every trace
+    # then keeps one role for good, derived from its id, so that no surrogate is
+    # validated, calibrated or certified on a row it has learned.
+    warm_start: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 < self.target_teacher_agreement <= 1.0:
