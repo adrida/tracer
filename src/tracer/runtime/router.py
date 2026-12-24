@@ -42,11 +42,11 @@ class Router:
         self.manifest = manifest
         self.embedder = embedder
         self._ood_gate = ood_gate
-        self._train_embeddings = train_embeddings
+        # The index keeps its own copy, so the embeddings are not held twice.
         self._ood_index = None
         if ood_gate is not None and train_embeddings is not None and len(train_embeddings):
-            from sklearn.neighbors import NearestNeighbors
-            self._ood_index = NearestNeighbors().fit(np.asarray(train_embeddings, dtype=np.float32))
+            from tracer.fit.ood import NeighbourIndex
+            self._ood_index = NeighbourIndex(train_embeddings)
 
     @classmethod
     def load(cls, artifact_dir: Union[str, Path], embedder=None) -> "Router":
@@ -81,7 +81,8 @@ class Router:
                 ood_gate = _json.loads(ood_path.read_text())
                 reference = artifact_dir / "ood_reference.npy"
                 if reference.exists() or manifest.ood_required:
-                    train_emb = np.load(reference, allow_pickle=False)
+                    # Mapped, since the index makes the one copy that stays in memory.
+                    train_emb = np.load(reference, allow_pickle=False, mmap_mode="r")
                 else:
                     # Legacy policies used all stored embeddings as reference.
                     # Preserve their behavior; do not invent certification.
@@ -95,11 +96,11 @@ class Router:
 
     def _ood_flags(self, X: np.ndarray, preds) -> np.ndarray:
         """True where each row is out-of-distribution (force-deferred)."""
-        if self._ood_gate is None or self._train_embeddings is None:
+        if self._ood_index is None:
             return np.zeros(len(X), dtype=bool)
         from tracer.fit.ood import ood_mask
         labels = [self._idx_to_label.get(int(p), "?") for p in preds]
-        return ood_mask(X, self._train_embeddings, labels, self._ood_gate, index=self._ood_index)
+        return ood_mask(X, None, labels, self._ood_gate, index=self._ood_index)
 
     def _to_embedding(self, input) -> np.ndarray:
         """Convert input (text or array) to a (dim,) float32 embedding."""
@@ -201,8 +202,10 @@ class Router:
         preds, handled, stage_id = route_pipeline(self._stages, X)
         # OOD safety net: force-defer rows far from the training distribution.
         if self._ood_gate is not None and np.asarray(handled).any():
-            ood = self._ood_flags(X, preds)
-            handled = np.asarray(handled) & ~ood
+            # Deferred rows need no check, whatever their distance.
+            rows = np.flatnonzero(handled)
+            handled = np.array(handled)
+            handled[rows] = ~self._ood_flags(X[rows], preds[rows])
             stage_id = np.where(handled, stage_id, -1)
         labels = []
         decisions = []

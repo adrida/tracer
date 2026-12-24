@@ -24,6 +24,43 @@ from typing import Optional
 import numpy as np
 
 
+class NeighbourIndex:
+    """Distances from queries to their nearest reference embeddings, by exhaustive search.
+
+    scikit-learn converts a float32 reference to float64 on every brute force
+    query. Here the reference stays in float32, centred so that a shared offset
+    of the embeddings costs no precision, and one matrix product finds the
+    neighbours. Their distances are then computed in float64.
+    """
+
+    # Queries compared at once, which bounds the size of the distance matrix.
+    BATCH = 256
+
+    def __init__(self, reference: np.ndarray):
+        reference = np.asarray(reference, dtype=np.float32)
+        self._centre = reference.mean(axis=0, dtype=np.float64).astype(np.float32)
+        self._reference = reference - self._centre
+        self._squared_norms = np.einsum("ij,ij->i", self._reference, self._reference)
+
+    def __len__(self) -> int:
+        return len(self._reference)
+
+    def distances(self, queries: np.ndarray, k: int) -> np.ndarray:
+        """Euclidean distances to the `k` nearest references, ascending, one row per query."""
+        queries = np.asarray(queries, dtype=np.float32) - self._centre
+        batches = [self._batch_distances(queries[i:i + self.BATCH], k)
+                   for i in range(0, len(queries), self.BATCH)]
+        return np.concatenate(batches) if batches else np.zeros((0, k))
+
+    def _batch_distances(self, queries: np.ndarray, k: int) -> np.ndarray:
+        # The squared norm of the query is the same for every reference, so it
+        # does not change which ones are nearest.
+        closeness = self._squared_norms - 2 * (queries @ self._reference.T)
+        nearest = np.argpartition(closeness, k - 1, axis=1)[:, :k]
+        gaps = self._reference[nearest].astype(np.float64) - queries[:, None, :]
+        return np.sort(np.sqrt(np.einsum("qkd,qkd->qk", gaps, gaps)), axis=1)
+
+
 def fit_ood_gate(X_train: np.ndarray, pred_labels, k: int = 10,
                  quantile: float = 0.995) -> Optional[dict]:
     """Calibrate the OOD thresholds on the training embeddings.
@@ -36,10 +73,8 @@ def fit_ood_gate(X_train: np.ndarray, pred_labels, k: int = 10,
     n = len(X_train)
     if n < 20:
         return None
-    from sklearn.neighbors import NearestNeighbors
     k_eff = int(min(k, n - 1))
-    nn = NearestNeighbors(n_neighbors=k_eff + 1).fit(X_train)
-    d, _ = nn.kneighbors(X_train)
+    d = NeighbourIndex(X_train).distances(X_train, k_eff + 1)
     mean_d = d[:, 1:].mean(axis=1)  # drop self (col 0)
     global_thr = float(np.quantile(mean_d, quantile))
     labels = np.asarray([str(l) for l in pred_labels])
@@ -52,22 +87,23 @@ def fit_ood_gate(X_train: np.ndarray, pred_labels, k: int = 10,
             "global_thr": global_thr, "per_label_thr": per_label}
 
 
-def ood_mask(X_query: np.ndarray, X_train: np.ndarray, query_labels, gate, *, index=None) -> np.ndarray:
+def ood_mask(X_query: np.ndarray, X_train: np.ndarray, query_labels, gate, *,
+             index: Optional[NeighbourIndex] = None) -> np.ndarray:
     """Boolean array, True where a query is out-of-distribution (should defer).
 
     Uses the same mean-k-NN-distance rule the gate was calibrated with, comparing
-    against the per-predicted-label threshold (global fallback)."""
+    against the per-predicted-label threshold (global fallback). `index` holds
+    the training embeddings of a caller that queries repeatedly, and replaces
+    `X_train`."""
     X_query = np.asarray(X_query, dtype=np.float32)
-    if gate is None or X_train is None or len(X_train) == 0 or len(X_query) == 0:
+    if index is None and X_train is not None and len(X_train):
+        index = NeighbourIndex(X_train)
+    if gate is None or index is None or len(X_query) == 0:
         return np.zeros(len(X_query), dtype=bool)
-    from sklearn.neighbors import NearestNeighbors
-    k = int(min(gate.get("k", 10), len(X_train)))
+    k = int(min(gate.get("k", 10), len(index)))
     if k < 1:
         return np.zeros(len(X_query), dtype=bool)
-    if index is None:
-        index = NearestNeighbors(n_neighbors=k).fit(np.asarray(X_train, dtype=np.float32))
-    d, _ = index.kneighbors(X_query, n_neighbors=k)
-    mean_d = d.mean(axis=1)
+    mean_d = index.distances(X_query, k).mean(axis=1)
     per = gate.get("per_label_thr", {})
     g = float(gate.get("global_thr", np.inf))
     # Use the looser of the per-label and global thresholds: a safety net should
