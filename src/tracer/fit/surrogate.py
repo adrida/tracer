@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import time
 import warnings
-from typing import Any, Callable, Iterable, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
 from sklearn.ensemble import (
@@ -26,19 +27,33 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
+from tracer.fit.checkpoint import continue_training, knows_labels
+
 warnings.filterwarnings("ignore")
 
 SEED = 42
 
 
-def _candidates(n_samples: int, skip: Iterable[str] = (), seed: int = SEED) -> dict:
+@dataclass(frozen=True)
+class TrainedSurrogate:
+    """One trained candidate with its validation metrics."""
+
+    name: str
+    clf: Any
+    metrics: dict
+
+
+def _candidates(n_samples: int, skip: Iterable[str] = (), seed: int = SEED,
+                only: Iterable[str] = ()) -> dict:
     """Return model factory dict.  Factories are callables → fitted-ready estimator.
 
     Pass ``skip=("name", ...)`` to exclude candidates from the sweep, useful
     when one model is known to dominate wall-time on the target data (e.g.
-    ``skip=("gbt",)`` on large multi-class problems).
+    ``skip=("gbt",)`` on large multi-class problems). A non-empty ``only``
+    restricts the sweep to the candidates it names.
     """
     skip_set = set(skip)
+    only_set = set(only)
 
     # ── linear / logistic ────────────────────────────────────────────────────
     linear = {
@@ -110,6 +125,8 @@ def _candidates(n_samples: int, skip: Iterable[str] = (), seed: int = SEED) -> d
     merged = {**linear, **neural, **trees}
     if skip_set:
         merged = {k: v for k, v in merged.items() if k not in skip_set}
+    if only_set:
+        merged = {k: v for k, v in merged.items() if k in only_set}
     return merged
 
 
@@ -129,6 +146,56 @@ def _invoke_on_candidate(cb, name: str, val_f1: float, elapsed: float) -> None:
             cb(name, val_f1)
     except Exception as e:  # pragma: no cover, defensive
         warnings.warn(f"on_candidate callback raised: {e!r}", RuntimeWarning)
+
+
+def train_candidates(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    on_candidate: Optional[Callable[..., None]] = None,
+    skip: Iterable[str] = (),
+    seed: int = SEED,
+    only: Iterable[str] = (),
+    resume: Optional[Mapping[str, Any]] = None,
+) -> List[TrainedSurrogate]:
+    """Train the candidates and score each on the validation split, in zoo order.
+
+    ``resume`` maps candidate names to surrogates of an earlier fit. Those
+    continue from their weights, the others are trained from scratch. The rows
+    of ``X_val`` must not have trained them, see ``tracer.fit.checkpoint``.
+    One that never saw a label of ``y_train`` starts from scratch.
+    A candidate that fails to train or predict is left out.
+    """
+    resume = resume or {}
+    trained = []
+    for name, factory in _candidates(len(X_train), skip=skip, seed=seed, only=only).items():
+        t0 = time.perf_counter()
+        try:
+            if name in resume and knows_labels(resume[name], y_train):
+                clf = continue_training(resume[name], X_train, y_train, X_val, y_val)
+            else:
+                clf = factory()
+                clf.fit(X_train, y_train)
+            preds = clf.predict(X_val)
+        except Exception:
+            continue
+
+        val_f1 = float(f1_score(y_val, preds, average="macro", zero_division=0))
+        val_acc = float(accuracy_score(y_val, preds))
+        elapsed = time.perf_counter() - t0
+        trained.append(TrainedSurrogate(name, clf, {
+            "teacher_f1": val_f1, "teacher_acc": val_acc, "fit_seconds": elapsed}))
+        _invoke_on_candidate(on_candidate, name, val_f1, elapsed)
+    return trained
+
+
+def best_surrogate(trained: List[TrainedSurrogate]) -> Tuple[Any, Optional[str], Optional[dict]]:
+    """Highest validation macro-F1, the earliest in the zoo on a tie."""
+    if not trained:
+        return None, None, None
+    best = max(trained, key=lambda t: t.metrics["teacher_f1"])
+    return best.clf, best.name, best.metrics
 
 
 def search_best_surrogate(
@@ -156,39 +223,5 @@ def search_best_surrogate(
                        ``_candidates``). Useful for pruning models that
                        dominate wall-time, e.g. ``skip=("gbt",)``.
     """
-    n = len(X_train)
-    candidates = _candidates(n, skip=skip, seed=seed)
-
-    best_clf     = None
-    best_name    = None
-    best_metrics = None
-
-    for name, factory in candidates.items():
-        t0 = time.perf_counter()
-        clf = factory()
-        try:
-            clf.fit(X_train, y_train)
-        except (ValueError, np.linalg.LinAlgError, Exception):
-            continue
-
-        # Tree-based models don't have predict_proba by default for DT --
-        # all sklearn trees support it, so this is always fine.
-        try:
-            preds = clf.predict(X_val)
-        except Exception:
-            continue
-
-        val_f1 = float(f1_score(y_val, preds, average="macro", zero_division=0))
-        val_acc = float(accuracy_score(y_val, preds))
-        elapsed = time.perf_counter() - t0
-
-        metrics = {"teacher_f1": val_f1, "teacher_acc": val_acc, "fit_seconds": elapsed}
-
-        _invoke_on_candidate(on_candidate, name, val_f1, elapsed)
-
-        if best_clf is None or val_f1 > best_metrics["teacher_f1"]:
-            best_clf     = clf
-            best_name    = name
-            best_metrics = metrics
-
-    return best_clf, best_name, best_metrics
+    return best_surrogate(train_candidates(
+        X_train, y_train, X_val, y_val, on_candidate=on_candidate, skip=skip, seed=seed))

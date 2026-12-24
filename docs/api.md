@@ -64,6 +64,7 @@ tracer.fit(
     artifact_dir=".tracer",
     embeddings=None,
     config=None,
+    plan=None,
 ) -> FitResult
 ```
 
@@ -75,6 +76,7 @@ tracer.fit(
 | `artifact_dir` | `str \| Path` | `".tracer"` | Directory to save artifacts |
 | `embeddings` | `np.ndarray \| None` | `None` | Precomputed finite embeddings `(n, dim)`. If omitted, tries `<stem>.npy`, then `<stem>_embeddings.npy`; does not call an embedding model automatically |
 | `config` | `FitConfig \| None` | `None` | Fit configuration. Defaults to `FitConfig()` |
+| `plan` | `RefitPlan \| None` | `None` | Surrogates to train, from [`plan_refit()`](#tracerplan_refit). None sweeps the whole zoo |
 
 **Returns:** `FitResult`
 
@@ -132,6 +134,7 @@ tracer.update(
     artifact_dir=".tracer",
     new_embeddings=None,
     config=None,
+    plan=None,
 ) -> FitResult
 ```
 
@@ -143,6 +146,7 @@ tracer.update(
 | `artifact_dir` | `str \| Path` | `".tracer"` | Existing artifact directory to update |
 | `new_embeddings` | `np.ndarray \| None` | `None` | Embeddings for the NEW traces only `(n_new, dim)` |
 | `config` | `FitConfig \| None` | `None` | If None, reuses the saved fit configuration. An explicit configuration takes precedence and is not mutated. |
+| `plan` | `RefitPlan \| None` | `None` | Surrogates to train, from [`plan_refit()`](#tracerplan_refit). None sweeps the whole zoo |
 
 **Returns:** `FitResult` (same as `fit()`)
 
@@ -166,6 +170,58 @@ result = tracer.update(
 )
 print(result.manifest.certification)
 ```
+
+---
+
+## `tracer.plan_refit()`
+
+Decide whether a refit is worth running, and which surrogates it trains.
+
+```python
+tracer.plan_refit(
+    artifact_dir,
+    n_traces,
+    policy=None,
+    now=None,
+) -> RefitPlan
+```
+
+`n_traces` counts every trace available now, including those a caller leaves out
+when it samples the rows given to `fit()`. The call reads `refit_state.json`
+only, so it can run before any trace is loaded.
+
+| `plan.mode` | When, with the default `RefitPolicy()` | What `fit(plan=plan)` trains |
+|---|---|---|
+| `"sweep"` | No sweep recorded, or 50% more traces than at the last sweep | The whole zoo, from scratch |
+| `"finalists"` | 5% more traces than at the last fit, or a last fit 30 days old | The 2 best surrogates of the last sweep |
+| `"skip"` | Otherwise | Nothing. `fit()` and `update()` refuse this plan |
+
+```python
+policy = tracer.RefitPolicy(
+    finalists_growth=0.05, sweep_growth=0.50, max_age_days=30, n_finalists=2)
+plan = tracer.plan_refit(".tracer", n_traces=len(X), policy=policy)
+if plan.mode != "skip":
+    tracer.fit("traces.jsonl", embeddings=X, plan=plan,
+               config=tracer.FitConfig(warm_start=True))
+```
+
+The outcome of the final check is not part of the state, so it cannot influence
+which surrogates the next refit trains.
+
+### Continuing from the previous weights
+
+With `FitConfig(warm_start=True)`, the incremental surrogates (`sgd_log`,
+`mlp_1h`, `mlp_2h`) of a finalists refit continue from `checkpoint.joblib`. They
+train on earlier and new rows together, and keep their best epoch on the
+validation rows. Other surrogates, the residual stage and every `"sweep"` start
+from scratch. So does a surrogate whose labels, embedding width, seed or
+`certification_fraction` differ from the previous fit.
+
+A random split would move learned rows into the validation, calibration or
+certification partitions. Warm started fits derive the role of a trace from its
+`id` instead, or from its input text when it has none. Keep ids stable across
+fits. Certification rows accumulate across refits, so the statement about
+adaptive reuse in [concepts](concepts.md) applies to them.
 
 ---
 
@@ -569,6 +625,7 @@ class FitConfig:
     certification_alpha: float = 0.10
     verbose: bool = True
     skip_candidates: tuple = ()
+    warm_start: bool = False
 ```
 
 | Field | Description |
@@ -583,6 +640,7 @@ class FitConfig:
 | `certification_alpha` | One-sided error level for final certification; default 0.10. No distribution-shift or repeated adaptive testing guarantee. |
 | `verbose` | Emit fitting progress to stderr. Set `False` for quiet runs. |
 | `skip_candidates` | Candidate names to exclude. Use `("dt", "rf", "et", "gbt", "xgb")` for a linear/neural sweep. An empty tuple keeps all available candidates. |
+| `warm_start` | Continue incremental surrogates from the previous fit, with permanent row roles. See [`plan_refit()`](#tracerplan_refit). |
 
 **Example:**
 

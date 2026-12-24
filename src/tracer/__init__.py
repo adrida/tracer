@@ -33,6 +33,9 @@ _LAZY: dict[str, tuple[str, str]] = {
     "generate_sankey": ("tracer.analysis.sankey", "generate_sankey"),
     "serve": ("tracer.runtime.serve", "serve"),
     "Embedder": ("tracer.embeddings.embedder", "Embedder"),
+    "plan_refit": ("tracer.api", "plan_refit"),
+    "RefitPlan": ("tracer.api", "RefitPlan"),
+    "RefitPolicy": ("tracer.api", "RefitPolicy"),
     "FitConfig": ("tracer.config", "FitConfig"),
     "EmbeddingConfig": ("tracer.config", "EmbeddingConfig"),
     "ArtifactManifest": ("tracer.types", "ArtifactManifest"),
@@ -49,6 +52,7 @@ _LAZY: dict[str, tuple[str, str]] = {
 if TYPE_CHECKING:  # static analysers still see the real symbols
     from tracer.api import fit, load_router, report, update  # noqa: F401
     from tracer.config import EmbeddingConfig, FitConfig  # noqa: F401
+    from tracer.api import RefitPlan, RefitPolicy, plan_refit  # noqa: F401
     from tracer.analysis.html_report import generate_html_report  # noqa: F401
     from tracer.analysis.sankey import generate_sankey  # noqa: F401
     from tracer.embeddings.embedder import Embedder  # noqa: F401
@@ -89,6 +93,7 @@ __all__ = [
     "GenAISpan",
     "fit",
     "update",
+    "plan_refit",
     "load_router",
     "report",
     "embed",
@@ -99,6 +104,8 @@ __all__ = [
     # Config
     "FitConfig",
     "EmbeddingConfig",
+    "RefitPolicy",
+    "RefitPlan",
     # Types
     "ArtifactManifest",
     "BoundaryPair",

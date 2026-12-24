@@ -23,6 +23,8 @@ generation; a completed certification rejection instead publishes a null policy.
   index.faiss               ← FAISS index, if faiss-cpu is installed
   ood.json                  ← distance guard metadata, when fitted
   ood_reference.npy         ← development-only guard reference, when fitted
+  refit_state.json          ← trace counts, dates and ranking read by tracer.plan_refit()
+  checkpoint.joblib         ← surrogates that can continue, with FitConfig(warm_start=True)
   qualitative_report.json   ← XAI audit (slices, examples, boundary pairs)
   report.html               ← HTML audit report when generated
 ```

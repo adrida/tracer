@@ -24,9 +24,14 @@ from tracer.analysis.qualitative import build_qualitative_report
 from tracer.config import FitConfig
 from tracer.embeddings.index import EmbeddingIndex
 from tracer.fit.pipeline import (
-    evaluate_pipeline, fit_frontier, route_pipeline, apply_stage, _accept_scores, _predict,
+    SurrogateSweeps, evaluate_pipeline, fit_frontier, route_pipeline, apply_stage, _accept_scores, _predict,
 )
 from tracer.fit.certification import certification_split, certify_policy
+from tracer.fit.checkpoint import (
+    CERTIFICATION, CHECKPOINT_FILE, Checkpoint, assign_roles, can_continue, load_checkpoint, role_rows,
+    save_checkpoint,
+)
+from tracer.fit.refit import SKIP, RefitPlan, RefitPolicy, plan_refit, record_fit  # noqa: F401, public API
 from tracer.policy.artifacts import (
     load_manifest, load_pipeline, save_pipeline, save_qualitative_report, write_manifest,
 )
@@ -40,6 +45,7 @@ def fit(
     artifact_dir: Union[str, Path] = ".tracer",
     embeddings: Optional[np.ndarray] = None,
     config: Optional[FitConfig] = None,
+    plan: Optional[RefitPlan] = None,
 ) -> FitResult:
     """Fit and publish a complete artifact generation.
 
@@ -47,7 +53,11 @@ def fit(
     A completed noncertifying fit publishes a nondeployable manifest instead.
     Use one writer per artifact directory and reload readers after return;
     fit to a separate directory to evaluate a replacement before promotion.
+
+    `plan` comes from `plan_refit()` and limits the surrogates trained. Without
+    it the whole zoo is swept.
     """
+    _require_work(plan)
     artifact_dir = Path(artifact_dir)
     artifact_dir.absolute().parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{artifact_dir.name}-fit-",
@@ -59,7 +69,7 @@ def fit(
         else:
             staged.mkdir()
         _clear_model_artifacts(staged)
-        result = _fit_artifacts(trace_path, staged, embeddings, config)
+        result = _fit_artifacts(trace_path, staged, embeddings, config, plan)
         result.artifact_dir = str(artifact_dir)
         for field_name in ("pipeline_path", "index_path", "config_path", "qualitative_report_path"):
             path = getattr(result.manifest, field_name)
@@ -68,6 +78,38 @@ def fit(
         write_manifest(staged / "manifest.json", result.manifest)
         _publish_generation(staged, artifact_dir, root, result.notes)
     return result
+
+
+def _require_work(plan):
+    if plan is not None and plan.mode == SKIP:
+        raise ValueError(f"The refit plan is to skip this fit: {plan.reason}")
+
+
+def _partition(dataset, config):
+    """Row roles, or None for a random split, with the development and certification rows."""
+    if not config.warm_start:
+        return None, *certification_split(len(dataset), config.certification_fraction, config.seed)
+    roles = assign_roles(dataset.records, config.certification_fraction, config.seed)
+    return roles, np.flatnonzero(roles != CERTIFICATION), role_rows(roles, CERTIFICATION)
+
+
+def _resumable(artifact_dir, config, current: Checkpoint, plan):
+    """Surrogates of the previous fit that this one continues. A sweep starts every candidate afresh."""
+    if not config.warm_start or (plan is not None and not plan.candidates):
+        return {}
+    previous = load_checkpoint(artifact_dir)
+    return previous.models if previous is not None and previous.continues(current) else {}
+
+
+def _save_progress(artifact_dir, config, checkpoint: Checkpoint, sweeps, n_traces, plan):
+    """Record what the next refit starts from, whatever the final check decided."""
+    if config.warm_start:
+        checkpoint.models.update({t.name: t.clf for t in sweeps.first_stage if can_continue(t.clf)})
+        save_checkpoint(artifact_dir, checkpoint)
+    else:
+        (artifact_dir / CHECKPOINT_FILE).unlink(missing_ok=True)
+    record_fit(artifact_dir, plan.n_traces if plan else n_traces, sweeps.ranking(),
+               swept=plan is None or not plan.candidates)
 
 
 def _clear_model_artifacts(directory):
@@ -104,6 +146,7 @@ def _fit_artifacts(
     artifact_dir: Union[str, Path],
     embeddings: Optional[np.ndarray] = None,
     config: Optional[FitConfig] = None,
+    plan: Optional[RefitPlan] = None,
 ) -> FitResult:
     """Fit a TRACER routing policy from teacher traces.
 
@@ -114,6 +157,7 @@ def _fit_artifacts(
     embeddings : precomputed embedding matrix (n_traces x dim).
                  If None, looks for a .npy file next to trace_path.
     config : fitting configuration (defaults are sensible)
+    plan : surrogates to train, from plan_refit(). None sweeps the whole zoo
 
     Returns
     -------
@@ -142,8 +186,7 @@ def _fit_artifacts(
     X = _embedding_matrix(embeddings, len(dataset))
     # Even label discovery must not inspect reserved outcomes: a class seen
     # only there is an unknown label and counts as a mismatch if accepted.
-    development, certification_rows = certification_split(
-        len(X), config.certification_fraction, config.seed)
+    roles, development, certification_rows = _partition(dataset, config)
     labels = sorted({dataset.records[i].teacher_label for i in development})
     label_to_idx = {l: i for i, l in enumerate(labels)}
     y_teacher = np.array([label_to_idx.get(r.teacher_label, -1) for r in dataset.records], dtype=int)
@@ -172,10 +215,17 @@ def _fit_artifacts(
             elapsed = time.perf_counter() - _t0
             print(f"[tracer.fit +{elapsed:6.1f}s] {msg}", file=sys.stderr, flush=True)
 
+    checkpoint = Checkpoint(label_space=labels, embedding_dim=X.shape[1], seed=config.seed,
+                            certification_fraction=config.certification_fraction, models={})
+    sweeps = SurrogateSweeps(skip=config.skip_candidates, seed=config.seed,
+                             only=plan.candidates if plan else (),
+                             resume=_resumable(artifact_dir, config, checkpoint, plan))
     frontier, split = fit_frontier(X_dev, y_dev, targets,
                                    max_fit_labels=config.max_fit_labels,
                                    min_coverage=config.min_deploy_coverage,
-                                   log=log_fn, skip=config.skip_candidates, seed=config.seed)
+                                   log=log_fn, skip=config.skip_candidates, seed=config.seed,
+                                   roles=roles[development] if config.warm_start else None,
+                                   sweeps=sweeps)
 
     # Select best pipeline at target TA
     selected = None
@@ -262,6 +312,8 @@ def _fit_artifacts(
     else:
         notes.append(f"No deployable pipeline met the final teacher-agreement check: {certificate['status']}.")
 
+    _save_progress(artifact_dir, config, checkpoint, sweeps, len(dataset), plan)
+
     # Save traces for continual learning (update needs them)
     from tracer.traces.loader import save_traces
     all_traces_path = artifact_dir / "all_traces.jsonl"
@@ -326,6 +378,7 @@ def update(
     artifact_dir: Union[str, Path] = ".tracer",
     new_embeddings: Optional[np.ndarray] = None,
     config: Optional[FitConfig] = None,
+    plan: Optional[RefitPlan] = None,
 ) -> FitResult:
     """Refit a TRACER policy with additional traces (continual learning).
 
@@ -333,8 +386,11 @@ def update(
     and re-fits in a staging directory. Failed validation or fitting leaves the
     existing artifacts intact. Use one writer per artifact directory; reload
     readers after update() returns. An explicit config takes precedence over
-    the saved configuration and is never mutated.
+    the saved configuration and is never mutated. `plan` limits the surrogates
+    trained, as in `fit()`. With `FitConfig.warm_start`, incremental surrogates
+    continue from the previous weights.
     """
+    _require_work(plan)
     artifact_dir = Path(artifact_dir)
     manifest = load_manifest(artifact_dir / "manifest.json")
 
@@ -396,7 +452,7 @@ def update(
         _clear_model_artifacts(staged)
         combined_path = root / "combined.jsonl"
         save_traces(combined_ds, combined_path)
-        result = _fit_artifacts(combined_path, staged, embeddings=X_combined, config=config)
+        result = _fit_artifacts(combined_path, staged, embeddings=X_combined, config=config, plan=plan)
         result.artifact_dir = str(artifact_dir)
         result.manifest.n_retrains = manifest.n_retrains + 1
         for field_name in ("pipeline_path", "index_path", "config_path", "qualitative_report_path"):
