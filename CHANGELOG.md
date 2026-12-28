@@ -20,6 +20,8 @@ npm release; check the installed package version before relying on them.
   monotonic-coverage claims. Keep historical paper results identified as such.
 
 ### Fixed
+- Keep `tracer.fit()` callable when `tracer.runtime.router` or another module
+  that loads the `tracer.fit` subpackage is imported first.
 - Make direct `fit()` transactional as well as `update()`: partial reports,
   indexes, or manifests cannot replace a previously working generation.
 - Fail loading when a present or required OOD guard is unreadable or missing;
