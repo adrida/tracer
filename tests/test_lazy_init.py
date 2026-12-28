@@ -1,6 +1,7 @@
 """Lazy package init (PEP 562). `import tracer` must stay cheap and not import
 the heavy ML stack until a real symbol is accessed."""
 import importlib
+import subprocess
 import sys
 
 
@@ -51,3 +52,20 @@ def test_lazy_access_caches():
     a = tracer.TraceRecord
     b = tracer.TraceRecord
     assert a is b  # cached into module globals after first access
+
+
+def test_fit_is_callable_after_importing_router_first(tmp_path):
+    # A fresh interpreter: import order is what matters here, and other tests
+    # may already have loaded tracer.api, which hides the problem.
+    code = (
+        "import tracer\n"
+        "from tracer.runtime.router import Router\n"
+        "try:\n"
+        "    tracer.fit('missing.jsonl')\n"
+        "except FileNotFoundError:\n"
+        "    print('reached fit')\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path,
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "reached fit"
